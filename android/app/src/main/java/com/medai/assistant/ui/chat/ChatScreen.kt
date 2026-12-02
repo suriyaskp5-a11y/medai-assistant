@@ -343,8 +343,7 @@ fun ChatScreen(
                         }
                         DropdownMenu(
                             expanded = showMenu,
-                            onDismissRequest = { showMenu = false },
-                            shape = RoundedCornerShape(20.dp)
+                            onDismissRequest = { showMenu = false }
                         ) {
                             DropdownMenuItem(
                                 text = { Text("Stop audio") },
@@ -500,8 +499,7 @@ fun ChatScreen(
                                     }
                                     DropdownMenu(
                                         expanded = showVoiceMenu,
-                                        onDismissRequest = { showVoiceMenu = false },
-                                        shape = RoundedCornerShape(20.dp)
+                                        onDismissRequest = { showVoiceMenu = false }
                                     ) {
                                         DropdownMenuItem(
                                             text = { Text("Speak in English") },
