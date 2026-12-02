@@ -1,5 +1,7 @@
 package com.medai.assistant.data.api
 
+import okhttp3.MultipartBody
+import okhttp3.RequestBody
 import retrofit2.http.*
 
 data class RegisterRequest(
@@ -93,4 +95,12 @@ interface MedAiApi {
 
     @POST("api/v1/conversations/{id}/messages")
     suspend fun sendMessage(@Path("id") id: String, @Body body: SendMessageRequest): MessageResponse
+
+    @Multipart
+    @POST("api/v1/conversations/{id}/messages/image")
+    suspend fun sendImageMessage(
+        @Path("id") id: String,
+        @Part image: MultipartBody.Part,
+        @Part("text") text: RequestBody
+    ): MessageResponse
 }

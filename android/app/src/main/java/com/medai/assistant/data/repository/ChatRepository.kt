@@ -1,6 +1,9 @@
 package com.medai.assistant.data.repository
 
 import com.medai.assistant.data.api.*
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.MultipartBody
+import okhttp3.RequestBody.Companion.toRequestBody
 import javax.inject.Inject
 import javax.inject.Singleton
 
@@ -26,5 +29,19 @@ class ChatRepository @Inject constructor(
 
     suspend fun sendMessage(conversationId: String, text: String): Result<MessageResponse> = runCatching {
         api.sendMessage(conversationId, SendMessageRequest(text = text))
+    }
+
+    suspend fun sendImageMessage(
+        conversationId: String,
+        imageBytes: ByteArray,
+        text: String
+    ): Result<MessageResponse> = runCatching {
+        val imagePart = MultipartBody.Part.createFormData(
+            "image",
+            "upload.jpg",
+            imageBytes.toRequestBody("image/jpeg".toMediaType())
+        )
+        val textBody = text.toRequestBody("text/plain".toMediaType())
+        api.sendImageMessage(conversationId, imagePart, textBody)
     }
 }

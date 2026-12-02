@@ -2,15 +2,18 @@ import logging
 import uuid
 from datetime import datetime, timezone
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
 from app.dependencies import get_current_user
 from app.firebase_client import db
-from app.gemini_client import generate_medical_answer
+from app.gemini_client import generate_image_answer, generate_medical_answer
 from app.schemas import KeyMedicalTerm, MessageResponse, SendMessageRequest
 
 logger = logging.getLogger(__name__)
 
 router = APIRouter()
+
+ALLOWED_IMAGE_TYPES = {"image/jpeg", "image/jpg", "image/png", "image/webp"}
+MAX_IMAGE_BYTES = 5 * 1024 * 1024  # 5 MB (the app compresses before upload)
 
 
 def _utcnow() -> datetime:
@@ -65,9 +68,9 @@ async def send_message(
     conv_data = conv_snapshot.to_dict()
 
     # 2. Validate text length (double-checked here as defence-in-depth)
-    if len(body.text) > 2000:
+    if len(body.text) > 8000:
         raise HTTPException(
-            status_code=422, detail="Message text must not exceed 2000 characters."
+            status_code=422, detail="Message text must not exceed 8000 characters."
         )
 
     # 3. Fetch last 10 messages for context (desc, then reverse for chronological order)
@@ -138,6 +141,109 @@ async def send_message(
         safety_note=ai_response.get("safety_note"),
         sources=ai_response.get("sources", []),
         out_of_scope=ai_response.get("out_of_scope", False),
+        created_at=now,
+    )
+
+
+@router.post(
+    "/conversations/{conv_id}/messages/image",
+    response_model=MessageResponse,
+    status_code=201,
+)
+async def send_image_message(
+    conv_id: str,
+    image: UploadFile = File(...),
+    text: str = Form(""),
+    current_user: dict = Depends(get_current_user),
+):
+    """
+    Upload an image (optionally with a question) and get a bilingual AI explanation.
+    The image itself is NOT stored — only the text of the exchange is saved.
+    """
+    uid = current_user["uid"]
+    text = (text or "").strip()
+
+    if len(text) > 2000:
+        raise HTTPException(status_code=422, detail="Message text must not exceed 2000 characters.")
+
+    mime = (image.content_type or "").lower()
+    if mime not in ALLOWED_IMAGE_TYPES:
+        raise HTTPException(
+            status_code=415,
+            detail="Unsupported image type. Please upload a JPEG, PNG or WebP image.",
+        )
+    mime = "image/jpeg" if mime == "image/jpg" else mime
+
+    image_bytes = await image.read(MAX_IMAGE_BYTES + 1)
+    if len(image_bytes) == 0:
+        raise HTTPException(status_code=422, detail="Uploaded image is empty.")
+    if len(image_bytes) > MAX_IMAGE_BYTES:
+        raise HTTPException(status_code=413, detail="Image is too large. Maximum size is 5 MB.")
+
+    conv_ref = (
+        db.collection("users").document(uid).collection("conversations").document(conv_id)
+    )
+    conv_snapshot = await conv_ref.get()
+    if not conv_snapshot.exists:
+        raise HTTPException(status_code=404, detail="Conversation not found.")
+    conv_data = conv_snapshot.to_dict()
+
+    msg_collection = conv_ref.collection("messages")
+    recent_query = msg_collection.order_by("created_at", direction="DESCENDING").limit(10)
+    recent_docs: list[dict] = []
+    async for msg_doc in recent_query.stream():
+        recent_docs.append(msg_doc.to_dict())
+    recent_docs.reverse()
+    conversation_history = _build_gemini_history(recent_docs)
+
+    ai_response = await generate_image_answer(image_bytes, mime, text, conversation_history)
+
+    now = _utcnow()
+    display_text = f"📷 {text}" if text else "📷 Image uploaded"
+
+    await msg_collection.add(
+        {"role": "user", "text": display_text, "has_image": True, "created_at": now}
+    )
+    _ts_a, assistant_msg_ref = await msg_collection.add(
+        {
+            "role": "assistant",
+            "text": display_text,
+            "has_image": True,
+            "detected_input_language": ai_response.get("detected_input_language", "en"),
+            "original_question": ai_response.get("original_question", display_text),
+            "english_question_translation": ai_response.get("english_question_translation"),
+            "english_answer": ai_response.get("english_answer", ""),
+            "tamil_explanation": ai_response.get("tamil_explanation", ""),
+            "key_medical_terms": ai_response.get("key_medical_terms", []),
+            "safety_note": ai_response.get("safety_note"),
+            "sources": ai_response.get("sources", []),
+            "out_of_scope": False,
+            "created_at": now,
+        }
+    )
+
+    update_data: dict = {"updated_at": now}
+    if conv_data.get("title", "New Conversation") == "New Conversation":
+        update_data["title"] = display_text[:60]
+    await conv_ref.update(update_data)
+
+    key_terms: list[KeyMedicalTerm] = []
+    for t in ai_response.get("key_medical_terms", []):
+        if isinstance(t, dict) and "term" in t and "tamil" in t:
+            key_terms.append(KeyMedicalTerm(term=t["term"], tamil=t["tamil"]))
+
+    return MessageResponse(
+        message_id=assistant_msg_ref.id,
+        conversation_id=conv_id,
+        detected_input_language=ai_response.get("detected_input_language", "en"),
+        original_question=ai_response.get("original_question", display_text),
+        english_question_translation=ai_response.get("english_question_translation"),
+        english_answer=ai_response.get("english_answer", ""),
+        tamil_explanation=ai_response.get("tamil_explanation", ""),
+        key_medical_terms=key_terms,
+        safety_note=ai_response.get("safety_note"),
+        sources=ai_response.get("sources", []),
+        out_of_scope=False,
         created_at=now,
     )
 

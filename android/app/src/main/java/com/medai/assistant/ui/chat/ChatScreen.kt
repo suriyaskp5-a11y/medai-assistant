@@ -1,5 +1,9 @@
 package com.medai.assistant.ui.chat
 
+import android.net.Uri
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
@@ -11,6 +15,8 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.AddPhotoAlternate
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.VolumeOff
@@ -20,6 +26,7 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.AnnotatedString
@@ -30,6 +37,7 @@ import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.hilt.navigation.compose.hiltViewModel
+import coil.compose.AsyncImage
 import com.medai.assistant.R
 
 /**
@@ -128,7 +136,12 @@ fun ChatScreen(
     val state by viewModel.uiState.collectAsState()
     var inputText by remember { mutableStateOf("") }
     var showMenu by remember { mutableStateOf(false) }
+    var selectedImage by remember { mutableStateOf<Uri?>(null) }
     val listState = rememberLazyListState()
+
+    val imagePicker = rememberLauncherForActivityResult(
+        ActivityResultContracts.PickVisualMedia()
+    ) { uri -> if (uri != null) selectedImage = uri }
 
     LaunchedEffect(conversationId) {
         viewModel.initializeConversation(conversationId)
@@ -208,33 +221,95 @@ fun ChatScreen(
                     )
                 }
 
+                if (selectedImage != null) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(start = 12.dp, top = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Box {
+                            AsyncImage(
+                                model = selectedImage,
+                                contentDescription = "Selected image",
+                                contentScale = ContentScale.Crop,
+                                modifier = Modifier
+                                    .size(72.dp)
+                                    .clip(RoundedCornerShape(12.dp))
+                            )
+                            IconButton(
+                                onClick = { selectedImage = null },
+                                modifier = Modifier
+                                    .align(Alignment.TopEnd)
+                                    .size(24.dp)
+                                    .background(Color(0xAA000000), CircleShape)
+                            ) {
+                                Icon(
+                                    Icons.Default.Close,
+                                    contentDescription = "Remove image",
+                                    tint = Color.White,
+                                    modifier = Modifier.size(14.dp)
+                                )
+                            }
+                        }
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            "Add a question (optional) and tap send",
+                            fontSize = 12.sp,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
                         .padding(8.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
+                    IconButton(
+                        onClick = {
+                            imagePicker.launch(
+                                PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                            )
+                        },
+                        enabled = !state.isLoading
+                    ) {
+                        Icon(
+                            Icons.Default.AddPhotoAlternate,
+                            contentDescription = "Upload image",
+                            tint = MaterialTheme.colorScheme.primary
+                        )
+                    }
                     OutlinedTextField(
                         value = inputText,
                         onValueChange = { inputText = it },
-                        placeholder = { Text("Ask in Tamil or English...") },
+                        placeholder = {
+                            Text(if (selectedImage != null) "Ask about this image..." else "Ask in Tamil or English...")
+                        },
                         modifier = Modifier.weight(1f),
                         maxLines = 4
                     )
                     Spacer(modifier = Modifier.width(8.dp))
                     IconButton(
                         onClick = {
-                            if (inputText.isNotBlank()) {
+                            val img = selectedImage
+                            if (img != null) {
+                                viewModel.sendImage(img, inputText)
+                                selectedImage = null
+                                inputText = ""
+                            } else if (inputText.isNotBlank()) {
                                 viewModel.sendMessage(inputText)
                                 inputText = ""
                             }
                         },
-                        enabled = inputText.isNotBlank() && !state.isLoading
+                        enabled = (inputText.isNotBlank() || selectedImage != null) && !state.isLoading
                     ) {
                         Icon(
                             imageVector = Icons.AutoMirrored.Filled.Send,
                             contentDescription = "Send",
-                            tint = if (inputText.isNotBlank()) MaterialTheme.colorScheme.primary else Color.Gray
+                            tint = if (inputText.isNotBlank() || selectedImage != null)
+                                MaterialTheme.colorScheme.primary else Color.Gray
                         )
                     }
                 }
@@ -330,11 +405,26 @@ fun MessageBubble(
                     .background(MaterialTheme.colorScheme.primary)
                     .padding(12.dp)
             ) {
-                Text(
-                    text = message.userText,
-                    color = MaterialTheme.colorScheme.onPrimary,
-                    fontSize = 15.sp
-                )
+                Column {
+                    if (message.imageUri != null) {
+                        AsyncImage(
+                            model = message.imageUri,
+                            contentDescription = "Uploaded image",
+                            contentScale = ContentScale.Crop,
+                            modifier = Modifier
+                                .size(width = 220.dp, height = 160.dp)
+                                .clip(RoundedCornerShape(10.dp))
+                        )
+                        if (message.userText.isNotBlank()) Spacer(modifier = Modifier.height(8.dp))
+                    }
+                    if (message.userText.isNotBlank()) {
+                        Text(
+                            text = message.userText,
+                            color = MaterialTheme.colorScheme.onPrimary,
+                            fontSize = 15.sp
+                        )
+                    }
+                }
             }
         }
     } else {
@@ -366,7 +456,7 @@ fun MessageBubble(
                         ) {
                             CircularProgressIndicator(modifier = Modifier.size(20.dp), strokeWidth = 2.dp)
                             Spacer(modifier = Modifier.width(12.dp))
-                            Text("Analyzing medical concept...", fontSize = 14.sp)
+                            Text("Analyzing...", fontSize = 14.sp)
                         }
                     } else if (message.outOfScope) {
                         Text(

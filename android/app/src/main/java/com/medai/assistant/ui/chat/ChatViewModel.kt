@@ -1,15 +1,25 @@
 package com.medai.assistant.ui.chat
 
 import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.net.Uri
 import android.speech.tts.TextToSpeech
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.medai.assistant.data.api.MessageResponse
 import com.medai.assistant.data.repository.ChatRepository
+import com.google.mlkit.vision.common.InputImage
+import com.google.mlkit.vision.text.TextRecognition
+import com.google.mlkit.vision.text.latin.TextRecognizerOptions
 import dagger.hilt.android.lifecycle.HiltViewModel
 import dagger.hilt.android.qualifiers.ApplicationContext
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.tasks.await
+import kotlinx.coroutines.withContext
+import java.io.ByteArrayOutputStream
 import java.util.Locale
 import javax.inject.Inject
 
@@ -17,6 +27,7 @@ data class ChatMessage(
     val id: String,
     val isUser: Boolean,
     val userText: String,
+    val imageUri: String? = null,
     val englishTranslation: String? = null,
     val englishAnswer: String? = null,
     val tamilExplanation: String? = null,
@@ -185,6 +196,154 @@ class ChatViewModel @Inject constructor(
                         )
                     }
                 }
+        }
+    }
+
+
+    // ---------------------------------------------------------------------
+    // Image upload + search
+    // ---------------------------------------------------------------------
+
+    /** Decode, down-scale (max 1280px) and JPEG-compress the picked image. */
+    private suspend fun compressImage(uri: Uri): ByteArray? = withContext(Dispatchers.IO) {
+        try {
+            val resolver = context.contentResolver
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            resolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, bounds) }
+
+            val maxSide = 1280
+            var sample = 1
+            while (bounds.outWidth / sample > maxSide * 2 || bounds.outHeight / sample > maxSide * 2) {
+                sample *= 2
+            }
+            val opts = BitmapFactory.Options().apply { inSampleSize = sample }
+            val bitmap = resolver.openInputStream(uri)?.use {
+                BitmapFactory.decodeStream(it, null, opts)
+            } ?: return@withContext null
+
+            val scale = maxSide.toFloat() / maxOf(bitmap.width, bitmap.height)
+            val scaled = if (scale < 1f) {
+                Bitmap.createScaledBitmap(
+                    bitmap,
+                    (bitmap.width * scale).toInt(),
+                    (bitmap.height * scale).toInt(),
+                    true
+                )
+            } else bitmap
+
+            ByteArrayOutputStream().use { out ->
+                scaled.compress(Bitmap.CompressFormat.JPEG, 85, out)
+                out.toByteArray()
+            }
+        } catch (e: Exception) {
+            null
+        }
+    }
+
+    fun sendImage(uri: Uri, caption: String) {
+        val text = caption.trim()
+        val convId = _uiState.value.conversationId
+        if (convId == null) {
+            viewModelScope.launch {
+                chatRepository.createConversation().onSuccess { conv ->
+                    _uiState.update { it.copy(conversationId = conv.id) }
+                    doSendImage(conv.id, uri, text)
+                }
+            }
+        } else {
+            doSendImage(convId, uri, text)
+        }
+    }
+
+    /** On-device OCR (ML Kit): free, offline, unlimited. */
+    private suspend fun extractText(uri: Uri): String = withContext(Dispatchers.IO) {
+        try {
+            val image = InputImage.fromFilePath(context, uri)
+            val recognizer = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
+            val result = recognizer.process(image).await()
+            recognizer.close()
+            result.text.trim()
+        } catch (e: Exception) {
+            ""
+        }
+    }
+
+    private fun showAssistant(response: MessageResponse) {
+        val assistantMsg = ChatMessage(
+            id = response.message_id,
+            isUser = false,
+            userText = "",
+            englishTranslation = response.english_question_translation,
+            englishAnswer = response.english_answer,
+            tamilExplanation = response.tamil_explanation,
+            keyTerms = response.key_medical_terms.map { it.term to it.tamil },
+            safetyNote = response.safety_note,
+            sources = response.sources,
+            outOfScope = response.out_of_scope
+        )
+        _uiState.update { state -> state.copy(messages = state.messages.dropLast(1) + assistantMsg) }
+    }
+
+    private fun showImageError(error: Throwable) {
+        val detail = error.message ?: ""
+        _uiState.update { state ->
+            state.copy(
+                messages = state.messages.dropLast(1),
+                error = when {
+                    detail.contains("429") -> "Daily or rate limit reached. Please wait a moment."
+                    detail.contains("401") -> "Session expired. Please sign in again."
+                    detail.contains("413") -> "Image is too large."
+                    detail.contains("415") -> "Unsupported image type. Use JPEG, PNG or WebP."
+                    detail.contains("timeout", ignoreCase = true) ->
+                        "Server is waking up (Render free tier cold start). Please try again!"
+                    else -> "Could not analyse the image. Please try again."
+                }
+            )
+        }
+    }
+
+    private fun doSendImage(convId: String, uri: Uri, text: String) {
+        val userMsg = ChatMessage(
+            id = System.currentTimeMillis().toString(),
+            isUser = true,
+            userText = text,
+            imageUri = uri.toString()
+        )
+        val loadingMsg = ChatMessage(id = "loading", isUser = false, userText = "", isLoading = true)
+        _uiState.update { it.copy(messages = it.messages + userMsg + loadingMsg, error = null) }
+
+        viewModelScope.launch {
+            // Step 1: read the text on the phone (unlimited, no server quota)
+            val scanned = extractText(uri)
+
+            if (scanned.length >= 20) {
+                val pageText = scanned.take(6000)
+                val prompt = buildString {
+                    append("📖 Textbook page scan.\n")
+                    append("Explain the key concepts on this page clearly for a medical student.\n")
+                    if (text.isNotBlank()) append("Student's question: $text\n")
+                    append("\nPage text:\n$pageText")
+                }
+                chatRepository.sendMessage(convId, prompt)
+                    .onSuccess { showAssistant(it) }
+                    .onFailure { showImageError(it) }
+                return@launch
+            }
+
+            // Step 2: no readable text (diagram, photo, scan) -> Gemini vision
+            val bytes = compressImage(uri)
+            if (bytes == null) {
+                _uiState.update { state ->
+                    state.copy(
+                        messages = state.messages.dropLast(1),
+                        error = "Could not read that image. Please try another one."
+                    )
+                }
+                return@launch
+            }
+            chatRepository.sendImageMessage(convId, bytes, text)
+                .onSuccess { showAssistant(it) }
+                .onFailure { showImageError(it) }
         }
     }
 

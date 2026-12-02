@@ -24,7 +24,11 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
 
     async def dispatch(self, request: Request, call_next):
         # Only rate-limit the message-sending endpoint
-        if not (request.url.path.endswith("/messages") and request.method == "POST"):
+        path = request.url.path
+        if not (
+            (path.endswith("/messages") or path.endswith("/messages/image"))
+            and request.method == "POST"
+        ):
             return await call_next(request)
 
         # Prefer the UID header set by auth middleware; fall back to client IP

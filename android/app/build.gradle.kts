@@ -64,5 +64,7 @@ dependencies {
     implementation(libs.coroutines.android)
     implementation(libs.kotlinx.serialization.json)
     implementation(libs.datastore.preferences)
+    implementation(libs.coil.compose)
+    implementation("com.google.mlkit:text-recognition:16.0.0")
     debugImplementation(libs.compose.ui.tooling)
 }

@@ -164,6 +164,101 @@ async def _call_free_fallback_llm(question: str) -> dict:
     return parsed
 
 
+IMAGE_PROMPT_ADDON = """
+
+## IMAGE INPUT
+The user has uploaded an image. Look at it carefully and:
+- Identify and describe what is in the image (e.g. medical diagram, anatomy figure, X-ray/scan, lab report, medicine strip/label, handwritten note, food, object, plant, etc.).
+- If the user also typed a question, answer that question using the image.
+- If there is no question, explain what the image shows and the key points a student should know.
+- Read and transcribe any visible text that matters.
+- For clinical images (X-ray, skin photo, scan), give EDUCATIONAL description only. Do NOT give a diagnosis. Set safety_note to advise consulting a doctor.
+- If the image is unclear, say so and mention what is unclear.
+- Put the user's typed question (or "Image uploaded") in original_question.
+"""
+
+
+async def _call_gemini_with_image(
+    model_name: str,
+    image_bytes: bytes,
+    mime_type: str,
+    question: str,
+    conversation_history: list[dict],
+) -> dict:
+    """Call a Gemini vision-capable model with an image + optional text."""
+    model = genai.GenerativeModel(
+        model_name=model_name,
+        system_instruction=SYSTEM_PROMPT + IMAGE_PROMPT_ADDON,
+        generation_config=genai.GenerationConfig(
+            temperature=0.5,
+            max_output_tokens=2048,
+            response_mime_type="application/json",
+        ),
+    )
+    prompt = question.strip() or "Please explain what this image shows."
+    contents: list[dict[str, Any]] = list(conversation_history)
+    contents.append(
+        {
+            "role": "user",
+            "parts": [
+                {"mime_type": mime_type, "data": image_bytes},
+                {"text": prompt},
+            ],
+        }
+    )
+
+    response = await model.generate_content_async(contents)
+    cleaned = _strip_code_fences(response.text)
+    parsed = json.loads(cleaned)
+
+    if not _REQUIRED_FIELDS.issubset(set(parsed.keys())):
+        missing = _REQUIRED_FIELDS - set(parsed.keys())
+        raise ValueError(f"Response missing required fields: {missing}")
+    return parsed
+
+
+def _build_image_fallback_response(question: str) -> dict:
+    resp = _build_fallback_response(question or "Image uploaded")
+    resp["english_answer"] = (
+        "**Image analysis is busy right now.**\n\n"
+        "• Please try uploading the image again in 10-15 seconds.\n"
+        "• Tip: use a clear, well-lit photo."
+    )
+    resp["tamil_explanation"] = (
+        "**பட ஆய்வு தற்போது பிஸியாக உள்ளது.**\n\n"
+        "• 10-15 வினாடிகள் கழித்து மீண்டும் படத்தை அனுப்பவும்.\n"
+        "• தெளிவான, நல்ல வெளிச்சமுள்ள படத்தைப் பயன்படுத்தவும்."
+    )
+    return resp
+
+
+async def generate_image_answer(
+    image_bytes: bytes,
+    mime_type: str,
+    question: str,
+    conversation_history: list[dict],
+) -> dict:
+    """
+    Analyse an uploaded image (optionally with a text question) and return the
+    same bilingual JSON structure as generate_medical_answer().
+    Only Gemini is used here (the free fallback LLM has no vision support).
+    """
+    for model_name in GEMINI_MODELS:
+        try:
+            logger.info(f"Attempting image answer with Gemini model: {model_name}")
+            parsed = await _call_gemini_with_image(
+                model_name, image_bytes, mime_type, question, conversation_history
+            )
+            return _sanitize_response(parsed, question or "Image uploaded")
+        except Exception as e:
+            err_str = str(e)
+            logger.warning(f"Gemini image {model_name} failed: {type(e).__name__} ({e})")
+            if any(t in err_str for t in ["429", "ResourceExhausted", "RESOURCE_EXHAUSTED", "quota", "Quota"]):
+                break
+
+    return _build_image_fallback_response(question)
+
+
 def _build_fallback_response(question: str) -> dict:
     """
     Build a helpful fallback response when all models are temporarily busy.

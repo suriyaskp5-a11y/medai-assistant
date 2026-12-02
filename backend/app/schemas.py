@@ -4,7 +4,7 @@ from datetime import datetime
 
 
 class SendMessageRequest(BaseModel):
-    text: str = Field(..., min_length=1, max_length=2000)
+    text: str = Field(..., min_length=1, max_length=8000)
 
 
 class KeyMedicalTerm(BaseModel):
