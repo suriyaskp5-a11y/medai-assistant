@@ -33,6 +33,17 @@ data class SendMessageRequest(
     val text: String
 )
 
+/** One earlier turn sent along so the AI keeps context (history itself is stored on the phone). */
+data class HistoryTurnDto(
+    val role: String,   // "user" | "assistant"
+    val text: String
+)
+
+data class StatelessMessageRequest(
+    val text: String,
+    val history: List<HistoryTurnDto> = emptyList()
+)
+
 data class KeyMedicalTerm(
     val term: String,
     val tamil: String
@@ -75,6 +86,10 @@ data class ConversationDetail(
 )
 
 interface MedAiApi {
+    /** Liveness probe (no auth). Used to keep the free Render server awake. */
+    @GET("health")
+    suspend fun health()
+
     @POST("api/v1/auth/register")
     suspend fun register(@Body body: RegisterRequest): UserProfile
 
@@ -102,5 +117,17 @@ interface MedAiApi {
         @Path("id") id: String,
         @Part image: MultipartBody.Part,
         @Part("text") text: RequestBody
+    ): MessageResponse
+
+    // --- Stateless endpoints: nothing is stored on the server -------------------------------
+    @POST("api/v1/stateless/messages")
+    suspend fun sendStatelessMessage(@Body body: StatelessMessageRequest): MessageResponse
+
+    @Multipart
+    @POST("api/v1/stateless/messages/image")
+    suspend fun sendStatelessImage(
+        @Part image: MultipartBody.Part,
+        @Part("text") text: RequestBody,
+        @Part("history") history: RequestBody
     ): MessageResponse
 }

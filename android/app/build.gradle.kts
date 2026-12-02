@@ -8,6 +8,12 @@ plugins {
     kotlin("kapt")
 }
 
+kapt {
+    arguments {
+        arg("room.schemaLocation", "$projectDir/schemas")
+    }
+}
+
 android {
     namespace = "com.medai.assistant"
     compileSdk = 34
@@ -66,5 +72,11 @@ dependencies {
     implementation(libs.datastore.preferences)
     implementation(libs.coil.compose)
     implementation("com.google.mlkit:text-recognition:16.0.0")
+    implementation(libs.room.runtime)
+    implementation(libs.room.ktx)
+    kapt(libs.room.compiler)
+    implementation(libs.exifinterface)
+    implementation(libs.ucrop)
+    implementation("androidx.appcompat:appcompat:1.6.1")
     debugImplementation(libs.compose.ui.tooling)
 }

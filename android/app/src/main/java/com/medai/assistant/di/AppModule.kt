@@ -2,7 +2,13 @@ package com.medai.assistant.di
 
 import com.google.firebase.auth.FirebaseAuth
 import com.medai.assistant.BuildConfig
+import android.content.Context
+import androidx.room.Room
 import com.medai.assistant.data.api.MedAiApi
+import com.medai.assistant.data.local.AppDatabase
+import com.medai.assistant.data.local.MIGRATION_1_2
+import com.medai.assistant.data.local.ChatDao
+import dagger.hilt.android.qualifiers.ApplicationContext
 import dagger.Module
 import dagger.Provides
 import dagger.hilt.InstallIn
@@ -28,7 +34,9 @@ object AppModule {
     @Singleton
     fun provideOkHttpClient(auth: FirebaseAuth): OkHttpClient {
         val logging = HttpLoggingInterceptor().apply {
-            level = HttpLoggingInterceptor.Level.BODY
+            // Never log chat text / images in release builds (privacy)
+            level = if (BuildConfig.DEBUG) HttpLoggingInterceptor.Level.BODY
+                    else HttpLoggingInterceptor.Level.NONE
         }
         return OkHttpClient.Builder()
             .addInterceptor(logging)
@@ -67,4 +75,17 @@ object AppModule {
     @Provides
     @Singleton
     fun provideMedAiApi(retrofit: Retrofit): MedAiApi = retrofit.create(MedAiApi::class.java)
+
+    // ---- Local on-device storage (chat history, messages, image references) ----
+
+    @Provides
+    @Singleton
+    fun provideDatabase(@ApplicationContext context: Context): AppDatabase =
+        Room.databaseBuilder(context, AppDatabase::class.java, "medai_local.db")
+            .addMigrations(MIGRATION_1_2)
+            .build()
+
+    @Provides
+    @Singleton
+    fun provideChatDao(db: AppDatabase): ChatDao = db.chatDao()
 }

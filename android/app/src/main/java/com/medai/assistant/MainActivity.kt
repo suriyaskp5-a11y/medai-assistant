@@ -3,7 +3,18 @@ package com.medai.assistant
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
+import androidx.compose.animation.AnimatedContentTransitionScope
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
 import androidx.compose.runtime.Composable
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.lifecycleScope
+import androidx.lifecycle.repeatOnLifecycle
+import com.medai.assistant.data.api.ServerKeepAlive
+import kotlinx.coroutines.launch
+import javax.inject.Inject
 import androidx.hilt.navigation.compose.hiltViewModel
 import androidx.navigation.NavType
 import androidx.navigation.compose.NavHost
@@ -18,8 +29,17 @@ import dagger.hilt.android.AndroidEntryPoint
 
 @AndroidEntryPoint
 class MainActivity : ComponentActivity() {
+
+    @Inject lateinit var keepAlive: ServerKeepAlive
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+
+        // Keep the free-tier backend warm, but only while the app is visible.
+        lifecycleScope.launch {
+            repeatOnLifecycle(Lifecycle.State.STARTED) { keepAlive.run() }
+        }
+
         setContent {
             MedAiTheme {
                 MedAiNavGraph()
@@ -35,7 +55,23 @@ fun MedAiNavGraph() {
 
     val startDestination = if (authViewModel.isLoggedIn) "chat" else "login"
 
-    NavHost(navController = navController, startDestination = startDestination) {
+    val slide = tween<androidx.compose.ui.unit.IntOffset>(380, easing = FastOutSlowInEasing)
+    NavHost(
+        navController = navController,
+        startDestination = startDestination,
+        enterTransition = {
+            slideIntoContainer(AnimatedContentTransitionScope.SlideDirection.Start, slide) + fadeIn(tween(380))
+        },
+        exitTransition = {
+            slideOutOfContainer(AnimatedContentTransitionScope.SlideDirection.Start, slide, targetOffset = { it / 4 }) + fadeOut(tween(280))
+        },
+        popEnterTransition = {
+            slideIntoContainer(AnimatedContentTransitionScope.SlideDirection.End, slide, initialOffset = { it / 4 }) + fadeIn(tween(380))
+        },
+        popExitTransition = {
+            slideOutOfContainer(AnimatedContentTransitionScope.SlideDirection.End, slide) + fadeOut(tween(280))
+        }
+    ) {
         composable("login") {
             LoginScreen(
                 onNavigateToRegister = { navController.navigate("register") },

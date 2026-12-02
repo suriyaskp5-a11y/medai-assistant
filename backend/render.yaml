@@ -13,7 +13,5 @@ services:
         sync: false
       - key: ALLOWED_ORIGINS
         value: "*"
-      - key: MAX_REQUESTS_PER_MINUTE
-        value: "5"
-      - key: MAX_REQUESTS_PER_DAY
-        value: "25"
+      - key: GROQ_API_KEY
+        sync: false

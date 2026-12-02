@@ -1,13 +1,14 @@
 package com.medai.assistant.ui.chat
 
 import android.content.Context
-import android.graphics.Bitmap
-import android.graphics.BitmapFactory
 import android.net.Uri
 import android.speech.tts.TextToSpeech
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.medai.assistant.data.api.HistoryTurnDto
 import com.medai.assistant.data.api.MessageResponse
+import com.medai.assistant.data.local.ImageProcessor
+import com.medai.assistant.data.local.MessageEntity
 import com.medai.assistant.data.repository.ChatRepository
 import com.google.mlkit.vision.common.InputImage
 import com.google.mlkit.vision.text.TextRecognition
@@ -19,9 +20,15 @@ import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.tasks.await
 import kotlinx.coroutines.withContext
-import java.io.ByteArrayOutputStream
+import retrofit2.HttpException
+import java.io.File
+import java.net.ConnectException
+import java.net.SocketTimeoutException
+import java.net.UnknownHostException
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicBoolean
 import javax.inject.Inject
+import kotlin.coroutines.cancellation.CancellationException
 
 data class ChatMessage(
     val id: String,
@@ -35,13 +42,16 @@ data class ChatMessage(
     val safetyNote: String? = null,
     val sources: List<String> = emptyList(),
     val outOfScope: Boolean = false,
-    val isLoading: Boolean = false
+    val isLoading: Boolean = false,
+    val createdAt: Long = 0L
 )
 
 data class ChatUiState(
     val messages: List<ChatMessage> = emptyList(),
     val conversationId: String? = null,
     val isLoading: Boolean = false,
+    /** True from the moment a send / regenerate starts until its answer (or error) is shown. */
+    val isSending: Boolean = false,
     val isSpeakingEn: Boolean = false,
     val isSpeakingTa: Boolean = false,
     val error: String? = null
@@ -50,6 +60,7 @@ data class ChatUiState(
 @HiltViewModel
 class ChatViewModel @Inject constructor(
     private val chatRepository: ChatRepository,
+    private val imageProcessor: ImageProcessor,
     @ApplicationContext private val context: Context
 ) : ViewModel(), TextToSpeech.OnInitListener {
 
@@ -60,6 +71,24 @@ class ChatViewModel @Inject constructor(
     private var ttsTa: TextToSpeech? = null
     private var ttsEnReady = false
     private var ttsTaReady = false
+
+    /**
+     * Synchronous re-entrancy guard. A StateFlow update is only seen by the UI on the next
+     * recomposition, so two fast taps could both pass an `isSending` check on the state alone
+     * (and both create a conversation / call the AI). compareAndSet closes that window.
+     */
+    private val sendGuard = AtomicBoolean(false)
+
+    private fun beginSend(): Boolean {
+        if (!sendGuard.compareAndSet(false, true)) return false
+        _uiState.update { it.copy(isSending = true, error = null) }
+        return true
+    }
+
+    private fun endSend() {
+        sendGuard.set(false)
+        _uiState.update { it.copy(isSending = false) }
+    }
 
     init {
         ttsEn = TextToSpeech(context) { status ->
@@ -80,57 +109,55 @@ class ChatViewModel @Inject constructor(
     override fun onInit(status: Int) {}
 
     fun initializeConversation(existingId: String? = null) {
-        if (!existingId.isNullOrBlank()) {
+        if (!existingId.isNullOrBlank() && existingId != _uiState.value.conversationId) {
             loadConversation(existingId)
-        } else if (_uiState.value.conversationId == null) {
-            startNewConversation()
         }
+        // New chats are created lazily on the first message, so no empty conversations pile up.
     }
 
     fun startNewConversation() {
         stopSpeaking()
-        viewModelScope.launch {
-            _uiState.update { it.copy(isLoading = true, error = null) }
-            chatRepository.createConversation()
-                .onSuccess { conv ->
-                    _uiState.update {
-                        it.copy(conversationId = conv.id, messages = emptyList(), isLoading = false)
-                    }
-                }
-                .onFailure {
-                    _uiState.update { state ->
-                        state.copy(isLoading = false, error = "Failed to start new conversation")
-                    }
-                }
-        }
+        _uiState.update { ChatUiState() }
     }
 
+    private fun MessageEntity.toChatMessage(): ChatMessage =
+        if (isUser) {
+            ChatMessage(
+                id = id,
+                isUser = true,
+                userText = userText,
+                imageUri = imagePath?.let { Uri.fromFile(File(it)).toString() },
+                createdAt = createdAt
+            )
+        } else {
+            ChatMessage(
+                id = id,
+                isUser = false,
+                userText = "",
+                englishTranslation = englishTranslation,
+                englishAnswer = englishAnswer,
+                tamilExplanation = tamilExplanation,
+                keyTerms = chatRepository.parseKeyTerms(keyTermsJson),
+                safetyNote = safetyNote,
+                sources = chatRepository.parseSources(sourcesJson),
+                outOfScope = outOfScope,
+                createdAt = createdAt
+            )
+        }
+
+    /** Loads a saved chat from the phone's own database (works offline). */
     fun loadConversation(id: String) {
         stopSpeaking()
         viewModelScope.launch {
             _uiState.update { it.copy(isLoading = true, error = null) }
-            chatRepository.getConversation(id)
-                .onSuccess { conv ->
-                    val messages = conv.messages.map { msg ->
-                        if (msg.role == "user") {
-                            ChatMessage(id = msg.message_id, isUser = true, userText = msg.original_text)
-                        } else {
-                            ChatMessage(
-                                id = msg.message_id,
-                                isUser = false,
-                                userText = "",
-                                englishAnswer = msg.english_answer,
-                                tamilExplanation = msg.tamil_explanation,
-                                englishTranslation = msg.english_question_translation,
-                                keyTerms = msg.key_medical_terms?.map { it.term to it.tamil } ?: emptyList(),
-                                safetyNote = msg.safety_note,
-                                sources = msg.sources ?: emptyList(),
-                                outOfScope = msg.out_of_scope ?: false
-                            )
-                        }
-                    }
+            chatRepository.getMessages(id)
+                .onSuccess { entities ->
                     _uiState.update {
-                        it.copy(conversationId = id, messages = messages, isLoading = false)
+                        it.copy(
+                            conversationId = id,
+                            messages = entities.map { e -> e.toChatMessage() },
+                            isLoading = false
+                        )
                     }
                 }
                 .onFailure {
@@ -141,209 +168,246 @@ class ChatViewModel @Inject constructor(
         }
     }
 
-    fun sendMessage(text: String) {
-        val trimmed = text.trim()
-        if (trimmed.isEmpty()) return
+    /** Returns the current conversation id, creating a local conversation if needed. */
+    private suspend fun ensureConversationId(): String? {
+        _uiState.value.conversationId?.let { return it }
+        val id = chatRepository.createConversation().getOrNull() ?: return null
+        _uiState.update { it.copy(conversationId = id) }
+        return id
+    }
 
-        val convId = _uiState.value.conversationId
-        if (convId == null) {
-            viewModelScope.launch {
-                chatRepository.createConversation().onSuccess { conv ->
-                    _uiState.update { it.copy(conversationId = conv.id) }
-                    doSendMessage(conv.id, trimmed)
-                }
-            }
-        } else {
-            doSendMessage(convId, trimmed)
+    private suspend fun showAssistant(convId: String, response: MessageResponse) {
+        val saved = chatRepository.saveAssistantMessage(convId, response)
+        _uiState.update { state ->
+            state.copy(messages = state.messages.filterNot { it.isLoading } + saved.toChatMessage())
         }
     }
 
-    private fun doSendMessage(convId: String, text: String) {
-        val userMsg = ChatMessage(id = System.currentTimeMillis().toString(), isUser = true, userText = text)
-        val loadingMsg = ChatMessage(id = "loading", isUser = false, userText = "", isLoading = true)
-        _uiState.update { it.copy(messages = it.messages + userMsg + loadingMsg, error = null) }
+    /** Thrown when a picked image cannot be decoded (corrupt file, out of memory, ...). */
+    private class ImageReadException : Exception("Could not read that image")
+
+    /** Maps a failure to a friendly message using exception TYPES / HTTP status codes, not text. */
+    private fun showError(error: Throwable, imageRequest: Boolean = false) {
+        if (error is CancellationException) throw error   // runCatching also catches cancellation
+
+        val genericFailure = if (imageRequest) "Could not analyse the image. Please try again."
+        else "Connection error. Please tap send again."
+        val coldStart = "Server is waking up or busy. Please tap send again in a few seconds."
+
+        val message = when (error) {
+            is HttpException -> when (error.code()) {
+                429 -> "The AI service is at capacity right now. Please try again shortly."
+                401 -> "Session expired. Please sign in again."
+                413 -> "Image is too large."
+                415 -> "Unsupported image type. Use JPEG, PNG or WebP."
+                502, 503, 504 -> coldStart
+                else -> if (imageRequest) genericFailure
+                else "Server error (${error.code()}). Please try again."
+            }
+            is SocketTimeoutException -> coldStart
+            is UnknownHostException, is ConnectException ->
+                "No internet connection. Please check your network and try again."
+            is ImageReadException -> "Could not read that image. Please try another one."
+            else -> genericFailure
+        }
+        _uiState.update { state ->
+            state.copy(messages = state.messages.filterNot { it.isLoading }, error = message)
+        }
+    }
+
+    private fun loadingBubble() = ChatMessage(id = "loading", isUser = false, userText = "", isLoading = true)
+
+    fun showMessage(message: String) {
+        _uiState.update { it.copy(error = message) }
+    }
+
+    /** Returns false (and does nothing) if empty or another send is already running. */
+    fun sendMessage(text: String): Boolean {
+        val trimmed = text.trim()
+        if (trimmed.isEmpty() || !beginSend()) return false
 
         viewModelScope.launch {
-            chatRepository.sendMessage(convId, text)
-                .onSuccess { response ->
-                    val assistantMsg = ChatMessage(
-                        id = response.message_id,
-                        isUser = false,
-                        userText = "",
-                        englishTranslation = response.english_question_translation,
-                        englishAnswer = response.english_answer,
-                        tamilExplanation = response.tamil_explanation,
-                        keyTerms = response.key_medical_terms.map { it.term to it.tamil },
-                        safetyNote = response.safety_note,
-                        sources = response.sources,
-                        outOfScope = response.out_of_scope
-                    )
-                    _uiState.update { state ->
-                        state.copy(messages = state.messages.dropLast(1) + assistantMsg)
-                    }
+            try {
+                val convId = ensureConversationId() ?: run {
+                    _uiState.update { it.copy(error = "Could not create a local chat. Storage full?") }
+                    return@launch
                 }
-                .onFailure { error ->
-                    val errorDetail = error.message ?: ""
-                    _uiState.update { state ->
-                        state.copy(
-                            messages = state.messages.dropLast(1),
-                            error = when {
-                                errorDetail.contains("429") -> "Daily or rate limit reached. Please wait a moment."
-                                errorDetail.contains("401") -> "Session expired. Please sign in again."
-                                errorDetail.contains("timeout", ignoreCase = true) -> "Server is waking up (Render free tier cold start). Please tap send again!"
-                                else -> "Connection error. Please tap send again."
-                            }
-                        )
-                    }
-                }
-        }
-    }
+                // History must be read BEFORE this message is saved, so it is not sent twice.
+                val history = chatRepository.buildHistory(convId)
+                val userMsg = chatRepository.saveUserMessage(convId, trimmed)
+                _uiState.update { it.copy(messages = it.messages + userMsg.toChatMessage() + loadingBubble()) }
 
+                chatRepository.askText(trimmed, history)
+                    .onSuccess { showAssistant(convId, it) }
+                    .onFailure { showError(it) }
+            } finally {
+                endSend()
+            }
+        }
+        return true
+    }
 
     // ---------------------------------------------------------------------
-    // Image upload + search
+    // Image upload (gallery / camera, EXIF-corrected, cropped) + OCR
     // ---------------------------------------------------------------------
 
-    /** Decode, down-scale (max 1280px) and JPEG-compress the picked image. */
-    private suspend fun compressImage(uri: Uri): ByteArray? = withContext(Dispatchers.IO) {
-        try {
-            val resolver = context.contentResolver
-            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-            resolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, bounds) }
-
-            val maxSide = 1280
-            var sample = 1
-            while (bounds.outWidth / sample > maxSide * 2 || bounds.outHeight / sample > maxSide * 2) {
-                sample *= 2
-            }
-            val opts = BitmapFactory.Options().apply { inSampleSize = sample }
-            val bitmap = resolver.openInputStream(uri)?.use {
-                BitmapFactory.decodeStream(it, null, opts)
-            } ?: return@withContext null
-
-            val scale = maxSide.toFloat() / maxOf(bitmap.width, bitmap.height)
-            val scaled = if (scale < 1f) {
-                Bitmap.createScaledBitmap(
-                    bitmap,
-                    (bitmap.width * scale).toInt(),
-                    (bitmap.height * scale).toInt(),
-                    true
-                )
-            } else bitmap
-
-            ByteArrayOutputStream().use { out ->
-                scaled.compress(Bitmap.CompressFormat.JPEG, 85, out)
-                out.toByteArray()
-            }
-        } catch (e: Exception) {
-            null
-        }
-    }
-
-    fun sendImage(uri: Uri, caption: String) {
-        val text = caption.trim()
-        val convId = _uiState.value.conversationId
-        if (convId == null) {
-            viewModelScope.launch {
-                chatRepository.createConversation().onSuccess { conv ->
-                    _uiState.update { it.copy(conversationId = conv.id) }
-                    doSendImage(conv.id, uri, text)
-                }
-            }
-        } else {
-            doSendImage(convId, uri, text)
-        }
-    }
-
-    /** On-device OCR (ML Kit): free, offline, unlimited. */
+    /** On-device OCR (ML Kit): free, offline, unlimited. Input is already upright. */
     private suspend fun extractText(uri: Uri): String = withContext(Dispatchers.IO) {
         try {
             val image = InputImage.fromFilePath(context, uri)
             val recognizer = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
-            val result = recognizer.process(image).await()
-            recognizer.close()
-            result.text.trim()
+            try {
+                recognizer.process(image).await().text.trim()
+            } finally {
+                recognizer.close()
+            }
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             ""
         }
     }
 
-    private fun showAssistant(response: MessageResponse) {
-        val assistantMsg = ChatMessage(
-            id = response.message_id,
-            isUser = false,
-            userText = "",
-            englishTranslation = response.english_question_translation,
-            englishAnswer = response.english_answer,
-            tamilExplanation = response.tamil_explanation,
-            keyTerms = response.key_medical_terms.map { it.term to it.tamil },
-            safetyNote = response.safety_note,
-            sources = response.sources,
-            outOfScope = response.out_of_scope
-        )
-        _uiState.update { state -> state.copy(messages = state.messages.dropLast(1) + assistantMsg) }
+    private companion object {
+        const val DENSE_PAGE_CHARS = 300      // below this the image is analysed by the vision model
+        const val MIN_HINT_CHARS = 20
+        const val IMAGE_TEXT_LIMIT = 1900     // backend limit is 2000 chars
+        const val HINT_PREFIX = "\n\n[Text detected on the image by OCR - may contain errors]:\n"
     }
 
-    private fun showImageError(error: Throwable) {
-        val detail = error.message ?: ""
-        _uiState.update { state ->
-            state.copy(
-                messages = state.messages.dropLast(1),
-                error = when {
-                    detail.contains("429") -> "Daily or rate limit reached. Please wait a moment."
-                    detail.contains("401") -> "Session expired. Please sign in again."
-                    detail.contains("413") -> "Image is too large."
-                    detail.contains("415") -> "Unsupported image type. Use JPEG, PNG or WebP."
-                    detail.contains("timeout", ignoreCase = true) ->
-                        "Server is waking up (Render free tier cold start). Please try again!"
-                    else -> "Could not analyse the image. Please try again."
-                }
-            )
+    /** Temp URI the system camera app writes the photo into. */
+    fun newCameraUri(): Uri = imageProcessor.createCameraTarget()
+
+    /** Temp URI where the crop screen writes its result. */
+    fun newCropUri(): Uri = imageProcessor.createCropTarget()
+
+    fun showImageError(message: String) = showMessage(message)
+
+    /**
+     * Gets an answer for an already-saved (upright, private) image:
+     * on-device OCR first (free); if there is no readable text, Gemini vision.
+     */
+    private suspend fun answerImage(
+        savedUri: Uri,
+        text: String,
+        history: List<HistoryTurnDto>
+    ): Result<MessageResponse> {
+        val scanned = extractText(savedUri)
+        // Only treat the picture as a "textbook page" when it is really a dense page of readable
+        // Latin text. Short text (diagram labels, medicine strips, lab values) or unreadable text
+        // (e.g. Tamil, which this OCR cannot read) must go to the vision model so the picture
+        // itself is analysed.
+        if (isDenseReadableText(scanned)) {
+            val prompt = buildString {
+                append("📖 Textbook page scan.\n")
+                append("Explain the key concepts on this page clearly for a medical student.\n")
+                if (text.isNotBlank()) append("Student's question: $text\n")
+                append("\nPage text:\n${scanned.take(6000)}")
+            }
+            return chatRepository.askText(prompt, history)
         }
+        val bytes = imageProcessor.toUprightJpeg(savedUri)
+            ?: return Result.failure(ImageReadException())
+        // Pass short OCR text along as a hint (backend accepts <= 2000 chars of text).
+        val hint = if (scanned.length >= MIN_HINT_CHARS && looksLikeReadableText(scanned)) {
+            val budget = (IMAGE_TEXT_LIMIT - text.length - HINT_PREFIX.length).coerceAtLeast(0)
+            if (budget >= MIN_HINT_CHARS) HINT_PREFIX + scanned.take(budget) else ""
+        } else ""
+        val question = text.ifBlank { "Please explain what this image shows." }
+        return chatRepository.askImage(bytes, question + hint, history)
     }
 
-    private fun doSendImage(convId: String, uri: Uri, text: String) {
-        val userMsg = ChatMessage(
-            id = System.currentTimeMillis().toString(),
-            isUser = true,
-            userText = text,
-            imageUri = uri.toString()
-        )
-        val loadingMsg = ChatMessage(id = "loading", isUser = false, userText = "", isLoading = true)
-        _uiState.update { it.copy(messages = it.messages + userMsg + loadingMsg, error = null) }
+    /** Mostly letters/digits/punctuation => OCR really read text rather than noise. */
+    private fun looksLikeReadableText(s: String): Boolean {
+        val chars = s.filterNot { it.isWhitespace() }
+        if (chars.isEmpty()) return false
+        val good = chars.count { it.isLetterOrDigit() || it in ".,;:()-%/+=°µ'\"" }
+        return good.toFloat() / chars.length >= 0.8f
+    }
+
+    private fun isDenseReadableText(s: String): Boolean =
+        s.length >= DENSE_PAGE_CHARS && looksLikeReadableText(s)
+
+    /** Returns false (and does nothing) if another send is already running. */
+    fun sendImage(uri: Uri, caption: String): Boolean {
+        val text = caption.trim()
+        if (!beginSend()) return false
 
         viewModelScope.launch {
-            // Step 1: read the text on the phone (unlimited, no server quota)
-            val scanned = extractText(uri)
-
-            if (scanned.length >= 20) {
-                val pageText = scanned.take(6000)
-                val prompt = buildString {
-                    append("📖 Textbook page scan.\n")
-                    append("Explain the key concepts on this page clearly for a medical student.\n")
-                    if (text.isNotBlank()) append("Student's question: $text\n")
-                    append("\nPage text:\n$pageText")
+            try {
+                val convId = ensureConversationId() ?: run {
+                    _uiState.update { it.copy(error = "Could not create a local chat. Storage full?") }
+                    return@launch
                 }
-                chatRepository.sendMessage(convId, prompt)
-                    .onSuccess { showAssistant(it) }
-                    .onFailure { showImageError(it) }
-                return@launch
-            }
 
-            // Step 2: no readable text (diagram, photo, scan) -> Gemini vision
-            val bytes = compressImage(uri)
-            if (bytes == null) {
-                _uiState.update { state ->
-                    state.copy(
-                        messages = state.messages.dropLast(1),
-                        error = "Could not read that image. Please try another one."
-                    )
+                // 1. Make a permanent, upright (EXIF-corrected) private copy on the phone.
+                val savedPath = imageProcessor.saveToPrivateStorage(uri)
+                if (savedPath == null) {
+                    _uiState.update { it.copy(error = "Could not read that image. Please try another one.") }
+                    return@launch
                 }
-                return@launch
+                val savedUri = Uri.fromFile(File(savedPath))
+
+                val history = chatRepository.buildHistory(convId)
+                val userMsg = chatRepository.saveUserMessage(convId, text, savedPath)
+                _uiState.update { it.copy(messages = it.messages + userMsg.toChatMessage() + loadingBubble()) }
+
+                // 2. OCR on the phone, or Gemini vision for diagrams / photos
+                answerImage(savedUri, text, history)
+                    .onSuccess { showAssistant(convId, it) }
+                    .onFailure { showError(it, imageRequest = true) }
+            } finally {
+                imageProcessor.clearTemp()
+                endSend()
             }
-            chatRepository.sendImageMessage(convId, bytes, text)
-                .onSuccess { showAssistant(it) }
-                .onFailure { showImageError(it) }
+        }
+        return true
+    }
+
+    // ---------------------------------------------------------------------
+    // Regenerate
+    // ---------------------------------------------------------------------
+
+    /**
+     * Asks the AI the same question again and replaces the LAST answer with the new one.
+     * The old answer is kept (and shown again) if the new request fails.
+     */
+    fun regenerateLast() {
+        val state = _uiState.value
+        val convId = state.conversationId ?: return
+        val oldAnswer = state.messages.lastOrNull() ?: return
+        if (oldAnswer.isUser || oldAnswer.isLoading) return
+        val question = state.messages.dropLast(1).lastOrNull { it.isUser } ?: return
+        if (!beginSend()) return
+
+        viewModelScope.launch {
+            try {
+                stopSpeaking()
+                _uiState.update { s ->
+                    s.copy(messages = s.messages.filterNot { it.id == oldAnswer.id } + loadingBubble())
+                }
+                // Context = everything BEFORE the question being re-asked.
+                val history = chatRepository.buildHistory(convId, before = question.createdAt)
+                val isImage = question.imageUri != null
+                val result = if (isImage) {
+                    answerImage(Uri.parse(question.imageUri), question.userText, history)
+                } else {
+                    chatRepository.askText(question.userText, history)
+                }
+                result
+                    .onSuccess { response ->
+                        chatRepository.deleteMessage(oldAnswer.id)
+                        showAssistant(convId, response)
+                    }
+                    .onFailure { error ->
+                        _uiState.update { s ->
+                            s.copy(messages = s.messages.filterNot { it.isLoading } + oldAnswer)
+                        }
+                        showError(error, imageRequest = isImage)
+                    }
+            } finally {
+                endSend()
+            }
         }
     }
 

@@ -7,7 +7,7 @@ A production-ready, zero-cost-to-start backend service for the MedAI Medical Stu
 - **AI Engine**: Google Gemini 1.5 Flash (via free API Studio key, 15 RPM / 1,500 RPD)
 - **Authentication**: Firebase Authentication (ID Token verification via Firebase Admin SDK)
 - **Database**: Cloud Firestore (NoSQL, Native Mode - 50K reads/day, 20K writes/day free)
-- **Rate Limiting**: Sliding window in-memory limiter (5 req/min, 25 req/day per user)
+- **No app-level rate limit**: usage is only bounded by your AI provider quotas
 - **Hosting Target**: Render.com Web Service (free tier, 750 free instance hours/month)
 
 ---

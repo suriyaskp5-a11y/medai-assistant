@@ -5,7 +5,7 @@ from datetime import datetime, timezone
 from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
 from app.dependencies import get_current_user
 from app.firebase_client import db
-from app.gemini_client import generate_image_answer, generate_medical_answer
+from app.gemini_client import AIUnavailableError, generate_image_answer, generate_medical_answer
 from app.schemas import KeyMedicalTerm, MessageResponse, SendMessageRequest
 
 logger = logging.getLogger(__name__)
@@ -86,7 +86,10 @@ async def send_message(
     conversation_history = _build_gemini_history(recent_docs)
 
     # 5. Call Gemini
-    ai_response = await generate_medical_answer(body.text, conversation_history)
+    try:
+        ai_response = await generate_medical_answer(body.text, conversation_history)
+    except AIUnavailableError:
+        raise HTTPException(status_code=503, detail="The AI service is busy. Please try again in a few seconds.")
 
     now = _utcnow()
 
@@ -196,7 +199,10 @@ async def send_image_message(
     recent_docs.reverse()
     conversation_history = _build_gemini_history(recent_docs)
 
-    ai_response = await generate_image_answer(image_bytes, mime, text, conversation_history)
+    try:
+        ai_response = await generate_image_answer(image_bytes, mime, text, conversation_history)
+    except AIUnavailableError:
+        raise HTTPException(status_code=503, detail="The AI service is busy. Please try again in a few seconds.")
 
     now = _utcnow()
     display_text = f"📷 {text}" if text else "📷 Image uploaded"

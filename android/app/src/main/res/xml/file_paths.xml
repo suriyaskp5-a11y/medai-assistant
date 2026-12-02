@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<paths>
+    <!-- Temporary camera captures and crop outputs -->
+    <cache-path name="camera_tmp" path="camera/" />
+</paths>

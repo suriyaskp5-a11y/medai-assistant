@@ -10,7 +10,6 @@ An end-to-end, production-ready, zero-cost-to-start Android application and back
 medai-assistant/
 ├── backend/                  # Python FastAPI Backend
 │   ├── app/
-│   │   ├── middleware/       # Sliding-window Rate Limiter (5 RPM, 25 RPD)
 │   │   ├── routers/          # Auth, Conversations, and Messages Endpoints
 │   │   ├── config.py         # Environment Settings
 │   │   ├── dependencies.py   # Bearer Token Auth Guard
@@ -66,3 +65,15 @@ medai-assistant/
    - Chat histories strictly partitioned under each user's authenticated UID.
    - Zero API keys or secrets embedded within the Android app.
    - Automatic JWT token refresh handled by Firebase SDK and OkHttp interceptors.
+
+## Local-first storage, camera & crop (update)
+
+- **Chat history, messages and images are stored only on the user's phone** (Room database +
+  private app storage). The server no longer saves conversations; the app sends the question
+  plus the last few turns to `POST /api/v1/stateless/messages` (and `/messages/image`) and
+  just receives the answer.
+- **Take photo** button next to the gallery picker (system camera, no CAMERA permission needed).
+- **EXIF rotation** is read with `ExifInterface` and applied before OCR / upload, so photos are
+  never sent sideways.
+- **Crop** step (uCrop) after picking or shooting; tap the preview to crop again.
+- The old Firestore endpoints still exist for older app versions, but the new app does not use them.

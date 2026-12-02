@@ -58,3 +58,14 @@ class UpdateUserRequest(BaseModel):
 
 class CreateConversationRequest(BaseModel):
     title: Optional[str] = "New Conversation"
+
+
+class HistoryTurn(BaseModel):
+    """One prior turn sent by the mobile app (chat history lives on the phone)."""
+    role: str = Field(..., pattern="^(user|assistant)$")
+    text: str = Field(..., max_length=8000)
+
+
+class StatelessMessageRequest(BaseModel):
+    text: str = Field(..., min_length=1, max_length=8000)
+    history: list[HistoryTurn] = Field(default_factory=list, max_length=20)

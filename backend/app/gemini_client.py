@@ -1,20 +1,21 @@
 import json
 import logging
 import re
-from typing import Any
-
-import google.generativeai as genai
 import httpx
+from google import genai
+from google.genai import types
 
 from app.config import settings
 
 logger = logging.getLogger(__name__)
 
-# Configure the Gemini SDK
-try:
-    genai.configure(api_key=settings.gemini_api_key)
-except Exception as e:
-    logger.warning(f"Could not configure Gemini SDK: {e}")
+# Single shared client (google-genai SDK). client.aio is the async interface.
+client = genai.Client(api_key=settings.gemini_api_key)
+
+# Bilingual (English + Tamil) JSON is long, and Tamil script is token-heavy.
+# 2048 truncated answers mid-JSON; newer Gemini models also count their internal
+# "thinking" tokens against this budget, so keep it generous.
+MAX_OUTPUT_TOKENS = 8192
 
 SYSTEM_PROMPT = """You are MedAI, a helpful bilingual AI assistant that answers ANY question clearly and comprehensively in both English and Tamil.
 
@@ -37,6 +38,17 @@ SYSTEM_PROMPT = """You are MedAI, a helpful bilingual AI assistant that answers 
 - Don't be vague. If asked "what is headache?", explain causes, types, symptoms, and remedies.
 - For medical questions: add a brief note to consult a doctor for personal symptoms.
 - For coding/tech questions: provide code examples when relevant.
+
+## ACCURACY RULES (very important)
+- Correctness beats completeness. State only facts you are confident are established, textbook-level knowledge.
+- If you are unsure, or the evidence is mixed, say so plainly (e.g. "guidelines differ", "this is not well established"). Never guess.
+- NEVER invent drug doses, lab reference ranges, statistics, guideline names, study names, authors or URLs. If an exact number is not certain, give the concept and tell the student to check a standard reference.
+- Use standard, correct terminology (drug classes, eponyms, anatomy). Prefer the mechanism / reason ("why") over bare lists.
+- If the question is ambiguous, answer the most likely meaning and state the assumption in one sentence.
+- Do not diagnose or recommend treatment for a specific person. For dosing, emergencies or personal symptoms, set safety_note to advise consulting a doctor.
+- "sources": list only well-known standard references you are sure exist (e.g. a textbook title such as "Guyton and Hall Textbook of Medical Physiology"). Otherwise return []. Never put URLs.
+- tamil_explanation must be a faithful explanation of english_answer: do NOT add, drop or change any medical claim, number or drug name between the two languages.
+- Do the reasoning silently and put only the final, checked answer into the JSON.
 
 ## RESPONSE FORMAT
 You MUST respond with ONLY valid JSON — no markdown code fences, no extra text before or after.
@@ -77,6 +89,19 @@ GEMINI_MODELS = [
 ]
 
 
+class AIUnavailableError(Exception):
+    """Every AI provider failed. Raised instead of returning a fake 'busy' answer, so the app
+    shows an error (and retries) rather than saving the apology as if it were a real answer."""
+
+
+def _is_quota_error(e: Exception) -> bool:
+    """True for HTTP 429 / quota-exhausted errors from google-genai (or any provider)."""
+    if getattr(e, "code", None) == 429 or getattr(e, "status_code", None) == 429:
+        return True
+    err = str(e)
+    return any(t in err for t in ("429", "RESOURCE_EXHAUSTED", "ResourceExhausted", "quota", "Quota"))
+
+
 def _strip_code_fences(text: str) -> str:
     """Remove markdown code fences that the model might add."""
     text = text.strip()
@@ -102,30 +127,66 @@ def _sanitize_response(parsed: dict, question: str) -> dict:
     return parsed
 
 
-async def _call_gemini_model(model_name: str, question: str, conversation_history: list[dict]) -> dict:
-    """Call a specific Gemini model via the Google GenerativeAI SDK."""
-    model = genai.GenerativeModel(
-        model_name=model_name,
-        system_instruction=SYSTEM_PROMPT,
-        generation_config=genai.GenerationConfig(
-            temperature=0.7,
-            max_output_tokens=2048,
-            response_mime_type="application/json",
-        ),
+def _to_contents(conversation_history: list[dict]) -> list[types.Content]:
+    """Convert [{"role","parts":[{"text"}]}] history dicts into google-genai Content objects."""
+    contents: list[types.Content] = []
+    for turn in conversation_history:
+        text = "".join(
+            p.get("text", "") for p in turn.get("parts", []) if isinstance(p, dict)
+        )
+        if text.strip():
+            role = "model" if turn.get("role") == "model" else "user"
+            contents.append(types.Content(role=role, parts=[types.Part(text=text)]))
+    return contents
+
+
+def _gen_config(system_instruction: str) -> types.GenerateContentConfig:
+    return types.GenerateContentConfig(
+        system_instruction=system_instruction,
+        temperature=0.3,
+        max_output_tokens=MAX_OUTPUT_TOKENS,
+        response_mime_type="application/json",
     )
-    contents: list[dict[str, Any]] = list(conversation_history)
-    contents.append({"role": "user", "parts": [{"text": question}]})
 
-    response = await model.generate_content_async(contents)
+
+def _parse_gemini_response(response) -> dict:
+    """Validate a google-genai response and return the parsed JSON dict."""
+    candidate = response.candidates[0] if response.candidates else None
+    if candidate is None:
+        feedback = getattr(response, "prompt_feedback", None)
+        raise ValueError(f"Gemini returned no candidates (prompt_feedback={feedback})")
+
+    finish = getattr(candidate, "finish_reason", None)
+    finish_name = getattr(finish, "name", str(finish)) if finish is not None else ""
+    if finish_name == "MAX_TOKENS":
+        # Truncated JSON can never parse; fail clearly so the next model is tried.
+        raise ValueError("Gemini output was truncated (MAX_TOKENS)")
+
     raw_text = response.text
-    cleaned = _strip_code_fences(raw_text)
-    parsed = json.loads(cleaned)
+    if not raw_text:
+        raise ValueError(f"Gemini returned empty text (finish_reason={finish_name})")
 
-    if not _REQUIRED_FIELDS.issubset(set(parsed.keys())):
-        missing = _REQUIRED_FIELDS - set(parsed.keys())
+    parsed = json.loads(_strip_code_fences(raw_text))
+    if not isinstance(parsed, dict):
+        raise ValueError("Gemini response JSON is not an object")
+
+    missing = _REQUIRED_FIELDS - set(parsed.keys())
+    if missing:
         raise ValueError(f"Response missing required fields: {missing}")
-
     return parsed
+
+
+async def _call_gemini_model(model_name: str, question: str, conversation_history: list[dict]) -> dict:
+    """Call a specific Gemini model via the google-genai SDK."""
+    contents = _to_contents(conversation_history)
+    contents.append(types.Content(role="user", parts=[types.Part(text=question)]))
+
+    response = await client.aio.models.generate_content(
+        model=model_name,
+        contents=contents,
+        config=_gen_config(SYSTEM_PROMPT),
+    )
+    return _parse_gemini_response(response)
 
 
 async def _call_free_fallback_llm(question: str) -> dict:
@@ -161,6 +222,9 @@ async def _call_free_fallback_llm(question: str) -> dict:
         cleaned = json_match.group()
 
     parsed = json.loads(cleaned)
+    missing = _REQUIRED_FIELDS - set(parsed.keys())
+    if missing:
+        raise ValueError(f"Fallback response missing required fields: {missing}")
     return parsed
 
 
@@ -186,35 +250,24 @@ async def _call_gemini_with_image(
     conversation_history: list[dict],
 ) -> dict:
     """Call a Gemini vision-capable model with an image + optional text."""
-    model = genai.GenerativeModel(
-        model_name=model_name,
-        system_instruction=SYSTEM_PROMPT + IMAGE_PROMPT_ADDON,
-        generation_config=genai.GenerationConfig(
-            temperature=0.5,
-            max_output_tokens=2048,
-            response_mime_type="application/json",
-        ),
-    )
     prompt = question.strip() or "Please explain what this image shows."
-    contents: list[dict[str, Any]] = list(conversation_history)
+    contents = _to_contents(conversation_history)
     contents.append(
-        {
-            "role": "user",
-            "parts": [
-                {"mime_type": mime_type, "data": image_bytes},
-                {"text": prompt},
+        types.Content(
+            role="user",
+            parts=[
+                types.Part.from_bytes(data=image_bytes, mime_type=mime_type),
+                types.Part(text=prompt),
             ],
-        }
+        )
     )
 
-    response = await model.generate_content_async(contents)
-    cleaned = _strip_code_fences(response.text)
-    parsed = json.loads(cleaned)
-
-    if not _REQUIRED_FIELDS.issubset(set(parsed.keys())):
-        missing = _REQUIRED_FIELDS - set(parsed.keys())
-        raise ValueError(f"Response missing required fields: {missing}")
-    return parsed
+    response = await client.aio.models.generate_content(
+        model=model_name,
+        contents=contents,
+        config=_gen_config(SYSTEM_PROMPT + IMAGE_PROMPT_ADDON),
+    )
+    return _parse_gemini_response(response)
 
 
 async def _call_groq_llm(question: str, conversation_history: list[dict]) -> dict:
@@ -239,14 +292,18 @@ async def _call_groq_llm(question: str, conversation_history: list[dict]) -> dic
                 "model": "llama-3.3-70b-versatile",
                 "messages": messages,
                 "temperature": 0.6,
-                "max_tokens": 2048,
+                "max_tokens": 4096,
                 "response_format": {"type": "json_object"},
             },
         )
         response.raise_for_status()
         raw = response.json()["choices"][0]["message"]["content"]
 
-    return json.loads(_strip_code_fences(raw))
+    parsed = json.loads(_strip_code_fences(raw))
+    missing = _REQUIRED_FIELDS - set(parsed.keys())
+    if missing:
+        raise ValueError(f"Groq response missing required fields: {missing}")
+    return parsed
 
 
 def _build_image_fallback_response(question: str) -> dict:
@@ -283,12 +340,11 @@ async def generate_image_answer(
             )
             return _sanitize_response(parsed, question or "Image uploaded")
         except Exception as e:
-            err_str = str(e)
             logger.warning(f"Gemini image {model_name} failed: {type(e).__name__} ({e})")
-            if any(t in err_str for t in ["429", "ResourceExhausted", "RESOURCE_EXHAUSTED", "quota", "Quota"]):
+            if _is_quota_error(e):
                 break
 
-    return _build_image_fallback_response(question)
+    raise AIUnavailableError("All Gemini models failed for the image request")
 
 
 def _build_fallback_response(question: str) -> dict:
@@ -337,10 +393,9 @@ async def generate_medical_answer(question: str, conversation_history: list[dict
             logger.info(f"Successfully generated answer with {model_name}")
             return _sanitize_response(parsed, question)
         except Exception as e:
-            err_str = str(e)
             logger.warning(f"Gemini {model_name} failed: {type(e).__name__} ({e})")
-            # If 429 quota exhausted or rate limited, don't waste time trying other Gemini models with the same key
-            if any(term in err_str for term in ["429", "ResourceExhausted", "RESOURCE_EXHAUSTED", "quota", "Quota"]):
+            # Quota is per API key, so other Gemini models would fail the same way: go to fallbacks
+            if _is_quota_error(e):
                 logger.warning("Gemini API quota exhausted (429). Switching immediately to Free Cloud LLM...")
                 gemini_quota_exhausted = True
                 break
@@ -361,6 +416,6 @@ async def generate_medical_answer(question: str, conversation_history: list[dict
     except Exception as e:
         logger.warning(f"Free Cloud LLM failed: {type(e).__name__} ({e})")
 
-    # 3. Fallback message (Guaranteed to return valid schema)
-    logger.info("Using built-in fallback response")
-    return _build_fallback_response(question)
+    # 4. Nothing worked: signal failure (HTTP 503) instead of storing an apology as an answer
+    logger.error("All AI providers failed")
+    raise AIUnavailableError("All AI providers failed")

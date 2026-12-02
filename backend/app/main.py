@@ -5,8 +5,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
 from app.config import settings
-from app.middleware.rate_limit import RateLimitMiddleware
-from app.routers import auth, conversations, messages
+from app.routers import auth, conversations, messages, stateless
 
 logging.basicConfig(
     level=logging.INFO,
@@ -40,20 +39,12 @@ app.add_middleware(
 )
 
 # ---------------------------------------------------------------------------
-# Rate limiting (applied before routers are executed)
-# ---------------------------------------------------------------------------
-app.add_middleware(
-    RateLimitMiddleware,
-    max_per_minute=settings.max_requests_per_minute,
-    max_per_day=settings.max_requests_per_day,
-)
-
-# ---------------------------------------------------------------------------
 # Routers
 # ---------------------------------------------------------------------------
 app.include_router(auth.router, prefix="/api/v1", tags=["auth"])
 app.include_router(conversations.router, prefix="/api/v1", tags=["conversations"])
 app.include_router(messages.router, prefix="/api/v1", tags=["messages"])
+app.include_router(stateless.router, prefix="/api/v1", tags=["stateless"])
 
 
 # ---------------------------------------------------------------------------

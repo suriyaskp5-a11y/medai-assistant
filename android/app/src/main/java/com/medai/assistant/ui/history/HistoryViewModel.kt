@@ -2,7 +2,7 @@ package com.medai.assistant.ui.history
 
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
-import com.medai.assistant.data.api.ConversationSummary
+import com.medai.assistant.data.local.ConversationWithPreview
 import com.medai.assistant.data.repository.ChatRepository
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -12,7 +12,7 @@ import kotlinx.coroutines.launch
 import javax.inject.Inject
 
 data class HistoryUiState(
-    val conversations: List<ConversationSummary> = emptyList(),
+    val conversations: List<ConversationWithPreview> = emptyList(),
     val isLoading: Boolean = false,
     val error: String? = null
 )
