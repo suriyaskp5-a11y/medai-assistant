@@ -6,6 +6,7 @@ from typing import Any
 class Settings(BaseSettings):
     gemini_api_key: str
     firebase_service_account_json: str
+    groq_api_key: str = ""
     allowed_origins: str = "*"
     max_requests_per_minute: int = 5
     max_requests_per_day: int = 25

@@ -217,6 +217,38 @@ async def _call_gemini_with_image(
     return parsed
 
 
+async def _call_groq_llm(question: str, conversation_history: list[dict]) -> dict:
+    """Free fallback: Groq (OpenAI-compatible). Needs GROQ_API_KEY env var."""
+    if not settings.groq_api_key:
+        raise RuntimeError("GROQ_API_KEY not set")
+
+    messages = [{"role": "system", "content": SYSTEM_PROMPT}]
+    for turn in conversation_history[-6:]:
+        text = "".join(p.get("text", "") for p in turn.get("parts", []) if isinstance(p, dict))
+        if text:
+            messages.append(
+                {"role": "assistant" if turn.get("role") == "model" else "user", "content": text}
+            )
+    messages.append({"role": "user", "content": question})
+
+    async with httpx.AsyncClient(timeout=45.0) as client:
+        response = await client.post(
+            "https://api.groq.com/openai/v1/chat/completions",
+            headers={"Authorization": f"Bearer {settings.groq_api_key}"},
+            json={
+                "model": "llama-3.3-70b-versatile",
+                "messages": messages,
+                "temperature": 0.6,
+                "max_tokens": 2048,
+                "response_format": {"type": "json_object"},
+            },
+        )
+        response.raise_for_status()
+        raw = response.json()["choices"][0]["message"]["content"]
+
+    return json.loads(_strip_code_fences(raw))
+
+
 def _build_image_fallback_response(question: str) -> dict:
     resp = _build_fallback_response(question or "Image uploaded")
     resp["english_answer"] = (
@@ -313,11 +345,18 @@ async def generate_medical_answer(question: str, conversation_history: list[dict
                 gemini_quota_exhausted = True
                 break
 
-    # 2. Free Cloud LLM (Unlimited, NO API key required, NO quota limit)
+    # 2. Groq fallback (free tier, needs GROQ_API_KEY)
     try:
-        logger.info("Attempting answer with Free Cloud LLM (Pollinations openai-fast)...")
+        logger.info("Attempting answer with Groq...")
+        parsed = await _call_groq_llm(question, conversation_history)
+        logger.info("Successfully generated answer with Groq")
+        return _sanitize_response(parsed, question)
+    except Exception as e:
+        logger.warning(f"Groq failed: {type(e).__name__} ({e})")
+
+    # 3. Pollinations (now often returns 402, kept as last resort)
+    try:
         parsed = await _call_free_fallback_llm(question)
-        logger.info("Successfully generated answer with Free Cloud LLM")
         return _sanitize_response(parsed, question)
     except Exception as e:
         logger.warning(f"Free Cloud LLM failed: {type(e).__name__} ({e})")
